@@ -41,15 +41,20 @@ if (createHash('sha256').update(bytes).digest('hex') !== spec.sha256)
   throw Error('Platform Tools archive SHA-256 mismatch');
 await fs.writeFile(archive, bytes);
 if (process.platform === 'win32') {
+  // The runner's PowerShell 7 Archive module can be inherited by Windows
+  // PowerShell 5.1, whose .NET framework lacks its overwrite overload.
   execFileSync(
-    'powershell.exe',
+    'pwsh.exe',
     [
       '-NoProfile',
       '-NonInteractive',
       '-Command',
-      'Expand-Archive -LiteralPath $env:ADB_TOOL_ARCHIVE -DestinationPath $env:ADB_TOOL_DIRECTORY -Force',
+      "$ErrorActionPreference = 'Stop'; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:ADB_TOOL_ARCHIVE, $env:ADB_TOOL_DIRECTORY, $true)",
     ],
-    { env: { ...process.env, ADB_TOOL_ARCHIVE: archive, ADB_TOOL_DIRECTORY: directory } },
+    {
+      windowsHide: true,
+      env: { ...process.env, ADB_TOOL_ARCHIVE: archive, ADB_TOOL_DIRECTORY: directory },
+    },
   );
 } else {
   execFileSync('unzip', ['-oq', archive, '-d', directory]);
