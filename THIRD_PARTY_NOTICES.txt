@@ -8201,10 +8201,10 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ============================================================================
-cookie 0.18.2 (Cargo)
+cookie 0.18.4 (Cargo)
 License: MIT OR Apache-2.0
 Project: https://github.com/SergioBenitez/cookie-rs
-Source: https://crates.io/api/v1/crates/cookie/0.18.2/download
+Source: https://crates.io/api/v1/crates/cookie/0.18.4/download
 
 --- LICENSE-APACHE ---
 Apache License
