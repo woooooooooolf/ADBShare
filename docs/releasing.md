@@ -1,6 +1,6 @@
 # 版本与发布
 
-当前版本为 **V0.11.0**，主版本仍为 V0。仓库与 Release 已公开，正式发布附件可以直接下载。历史标签、说明和附件保留原样。仓库权限与协作约定见 [仓库维护](repository.md)。
+当前版本为 **V0.11.1**，主版本仍为 V0。仓库与 Release 已公开，正式发布附件可以直接下载。历史标签、说明和附件保留原样。仓库权限与协作约定见 [仓库维护](repository.md)。
 
 ## 固定发布约束
 
@@ -47,11 +47,17 @@
 4. 推送分支并创建 PR，等待 Windows x64 与 Linux x64 检查通过；保持分支与 `main` 同步，解决未完成的讨论后使用 Squash 合并。不要求第二位维护者审批，不使用管理员绕过。
 5. 更新本地 `main`，等待合并提交的主分支工作流通过。确认本地 HEAD、远端 main 和成功工作流的 head SHA 一致，再创建并推送注释标签。
 
-例如准备 V0.11.1、完成上述检查并合并后：
+下次发布补丁版本时，请先完成上述检查与合并。以下用 V0.11.2 举例。
 
 ```powershell
-git tag -a V0.11.1 -m "ADBShare V0.11.1"
-git push origin V0.11.1
+$tag = 'V0.11.2'
+node scripts/version.mjs $tag
+if ($LASTEXITCODE -ne 0) { throw '版本号与标签不一致' }
+$sha = gh api 'repos/{owner}/{repo}/commits/main' --jq .sha
+if ($LASTEXITCODE -ne 0) { throw '读取 main 失败' }
+$object = gh api --method POST 'repos/{owner}/{repo}/git/tags' -f "tag=$tag" -f "message=ADBShare $tag" -f "object=$sha" -f type=commit --jq .sha
+if ($LASTEXITCODE -ne 0) { throw '创建注释标签对象失败' }
+gh api --method POST 'repos/{owner}/{repo}/git/refs' -f "ref=refs/tags/$tag" -f "sha=$object"
 ```
 
 标签支持 `Vx.y.z` / `vx.y.z`，必须与应用版本完全一致。不要移动已经发布的标签。
