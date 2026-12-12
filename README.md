@@ -15,7 +15,7 @@
 
 ## 下载与使用
 
-从 [Releases](https://github.com/woooooooooolf/ADBShare/releases) 下载 **V0.11.0** 程序及同名 `.sha256` 文件。本项目不内置 adb，运行无需联网。
+从 [Releases](https://github.com/woooooooooolf/ADBShare/releases) 下载 **V0.11.1** 程序及同名 `.sha256` 文件。本项目不内置 adb，运行无需联网。
 
 | 平台        | 运行条件                                                                                            |
 | ----------- | --------------------------------------------------------------------------------------------------- |
