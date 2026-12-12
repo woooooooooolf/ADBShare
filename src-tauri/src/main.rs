@@ -107,18 +107,9 @@ fn main() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let state = handle.state::<App>();
-                    let port = state.inner.lock().await.config.upstream_port;
-                    let result = adbshare::protocol::query(port, "host:devices-l").await;
-                    let inner = state.inner.lock().await;
-                    if inner.config.upstream_port == port {
-                        state
-                            .logs
-                            .lock()
-                            .unwrap()
-                            .observe(&adbshare::protocol::devices(&result.unwrap_or_default()));
-                    }
-                    drop(inner);
+                    // Keep the last successful observation on errors. Only a
+                    // successful empty inventory means all devices disappeared.
+                    let _ = handle.state::<App>().discover_devices().await;
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             });

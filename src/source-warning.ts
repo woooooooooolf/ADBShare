@@ -1,10 +1,22 @@
 // Advisory only. Rust remains the authority for validation and access checks.
+function ipv4Value(text: string): bigint | null {
+  if (!/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(text)) return null;
+  const bytes = text.split('.').map(Number);
+  if (bytes.some((n) => n > 255)) return null;
+  return bytes.reduce((v, b) => v * 256n + BigInt(b), 0n);
+}
+
 function addressValue(text: string): { value: bigint; bits: number } | null {
   if (!text.includes(':')) {
-    if (!/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(text)) return null;
-    const bytes = text.split('.').map(Number);
-    if (bytes.some((n) => n > 255)) return null;
-    return { value: bytes.reduce((v, b) => v * 256n + BigInt(b), 0n), bits: 32 };
+    const value = ipv4Value(text);
+    return value === null ? null : { value, bits: 32 };
+  }
+  // A dotted-decimal IPv6 tail fills the final two 16-bit words.
+  if (text.includes('.')) {
+    const start = text.lastIndexOf(':') + 1;
+    const tail = ipv4Value(text.slice(start));
+    if (tail === null) return null;
+    text = text.slice(0, start) + (tail >> 16n).toString(16) + ':' + (tail & 0xffffn).toString(16);
   }
   if (!/^[\da-f:]+$/i.test(text) || text.includes(':::')) return null;
   const halves = text.split('::');
@@ -19,8 +31,8 @@ function addressValue(text: string): { value: bigint; bits: number } | null {
   if (value >> 32n === 0xffffn) return null;
   return { value, bits: 128 };
 }
-export function hasNonLocalSources(sources: readonly string[]): boolean {
-  const blocks = [
+const localBlocks = (
+  [
     ['10.0.0.0', 8],
     ['172.16.0.0', 12],
     ['192.168.0.0', 16],
@@ -29,7 +41,12 @@ export function hasNonLocalSources(sources: readonly string[]): boolean {
     ['::1', 128],
     ['fc00::', 7],
     ['fe80::', 10],
-  ] as const;
+  ] as const
+).map(([address, prefix]) => {
+  const { bits, value } = addressValue(address)!;
+  return { bits, start: value, end: value + (1n << BigInt(bits - prefix)) };
+});
+export function hasNonLocalSources(sources: readonly string[]): boolean {
   return sources.some((source) => {
     const parts = source.split('/');
     if (parts.length > 2) return false;
@@ -40,13 +57,8 @@ export function hasNonLocalSources(sources: readonly string[]): boolean {
     const size = 1n << BigInt(ip.bits - prefix);
     const base = (ip.value / size) * size;
     const end = base + size - 1n;
-    return !blocks.some(([address, blockPrefix]) => {
-      const block = addressValue(address)!;
-      return (
-        ip.bits === block.bits &&
-        base >= block.value &&
-        end < block.value + (1n << BigInt(block.bits - blockPrefix))
-      );
-    });
+    return !localBlocks.some(
+      (block) => ip.bits === block.bits && base >= block.start && end < block.end,
+    );
   });
 }

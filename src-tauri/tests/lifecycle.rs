@@ -183,6 +183,58 @@ async fn external_firewall_mode_never_touches_rules_or_ledger() {
     server.abort();
 }
 #[tokio::test]
+async fn discovery_records_only_successful_observations_including_real_empty_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = group();
+    let app = app(dir.path(), vec![g.clone()], Arc::new(Fake::default()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    app.inner.lock().await.config.upstream_port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for response in [
+            Err("unavailable"),
+            Ok("A device\n"),
+            Err("unavailable"),
+            Ok("A device\n"),
+            Ok(""),
+            Ok(""),
+            Ok("A offline\n"),
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                protocol::read_frame(&mut stream).await.unwrap(),
+                "host:devices-l"
+            );
+            match response {
+                Ok(list) => protocol::okay_frame(&mut stream, list).await.unwrap(),
+                Err(error) => protocol::fail(&mut stream, error).await.unwrap(),
+            }
+        }
+    });
+
+    let view = || app.logs.lock().unwrap().view(Some(&g.id), Some("A"));
+    assert!(app.discover_devices().await.is_err());
+    assert!(view().states.is_empty());
+    app.discover_devices().await.unwrap();
+    assert!(app.discover_devices().await.is_err());
+    assert_eq!(view().states["A"], "device");
+    app.discover_devices().await.unwrap();
+    assert_eq!(view().records.len(), 1);
+    assert!(app.discover_devices().await.unwrap().is_empty());
+    assert_eq!(view().states["A"], "absent");
+    assert!(app.discover_devices().await.unwrap().is_empty());
+    app.discover_devices().await.unwrap();
+    assert_eq!(
+        view()
+            .records
+            .iter()
+            .map(|record| record.message.as_str())
+            .collect::<Vec<_>>(),
+        ["device", "absent", "offline"]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn delayed_discovery_does_not_record_devices_from_an_old_upstream_port() {
     let dir = tempfile::tempdir().unwrap();
     let g = group();

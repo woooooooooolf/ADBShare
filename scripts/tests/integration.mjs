@@ -1,6 +1,7 @@
 import { root, prepareWorkspace, runCommand } from './support.mjs';
 import { fixture, freePort, pack, Reader } from './fixture.mjs';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import net from 'node:net';
 import { once } from 'node:events';
 import { writeFile, readFile } from 'node:fs/promises';
@@ -81,6 +82,27 @@ async function adbHostAt(host, sharedPort, ...args) {
     ...args,
   ]);
   return stdout.trim();
+}
+async function assertExecOutput() {
+  const bytes = Buffer.from([0, 255, 65, 66, 0, 255, 254, 121]);
+  try {
+    for (const reset of [false, true]) {
+      lab.state.execResponse = { bytes, reset };
+      // exec-out returns the device stream verbatim, including invalid UTF-8.
+      const { stdout } = await promisify(execFile)(
+        process.env.ADB_PATH || 'adb',
+        ['-H', '127.0.0.1', '-P', String(port), '-s', 'SIM-PIXEL', 'exec-out', 'sample'],
+        { windowsHide: true, encoding: 'buffer', timeout: 15000 },
+      );
+      assert.deepEqual(
+        stdout,
+        bytes,
+        reset ? 'reset appended a control frame to exec-out' : 'exec-out changed bytes',
+      );
+    }
+  } finally {
+    lab.state.execResponse = null;
+  }
 }
 async function trackerSnapshot(format) {
   return new Promise((resolve, reject) => {
@@ -182,6 +204,8 @@ try {
   console.log('PASS standard adb shell v2 through modern tport');
   assert.equal(await adb('-t', '9001', 'shell', 'echo', 'transport-id-ok'), 'transport-id-ok');
   console.log('PASS standard adb transport-id');
+  await assertExecOutput();
+  console.log('PASS binary exec-out on clean EOF and upstream connection reset');
   for (const selector of [[], ['-s', 'SIM-PIXEL'], ['-t', '9001'], ['-d']]) {
     assert.equal(await adb(...selector, 'get-state'), 'device');
     assert.equal(await adb(...selector, 'get-serialno'), 'SIM-PIXEL');

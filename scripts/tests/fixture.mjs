@@ -112,6 +112,7 @@ export async function fixture() {
       { serial: 'emulator-5554', model: 'Virtual_Emulator', state: 'device', id: 9003 },
     ],
     deviceError: '',
+    execResponse: null,
     requests: [],
     files: new Map(),
     sockets: new Set(),
@@ -189,6 +190,16 @@ export async function fixture() {
       const service = await reader.frame();
       state.requests.push(service);
       socket.write('OKAY');
+      if (service.startsWith('exec:') && state.execResponse) {
+        const { bytes, reset } = state.execResponse;
+        if (!reset) return socket.end(bytes);
+        // Let the payload reach the relay before simulating a mid-stream ADB failure.
+        socket.write(bytes, () => {
+          const timer = setTimeout(() => socket.resetAndDestroy(), 150);
+          socket.once('close', () => clearTimeout(timer));
+        });
+        return;
+      }
       if (service.startsWith('shell') || service.startsWith('exec:')) {
         const command = service.slice(service.indexOf(':') + 1);
         if (command.includes('sleep')) return; // holds until gateway revokes this connection

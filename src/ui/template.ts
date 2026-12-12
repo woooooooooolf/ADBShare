@@ -227,6 +227,7 @@ export const appMarkup = /* HTML */ ` <aside>
         ><input id="upstream-port" type="number" min="1" max="65535"
       /></label>
       <p class="field-help" data-i18n="settingsPortHint"></p>
+      <p id="settings-feedback" class="error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button type="button" id="start-adb" class="secondary" data-i18n="startAdb"></button
         ><button type="submit" class="primary" data-i18n="save"></button>
@@ -312,10 +313,10 @@ export const appMarkup = /* HTML */ ` <aside>
   <dialog id="confirm-dialog">
     <h2 id="confirm-title"></h2>
     <p id="confirm-text"></p>
-    <div class="dialog-actions">
-      <button id="confirm-no" class="secondary" data-i18n="cancel"></button
-      ><button id="confirm-yes" class="primary" data-i18n="confirm"></button>
-    </div>
+    <form method="dialog" class="dialog-actions">
+      <button id="confirm-no" value="cancel" class="secondary" data-i18n="cancel"></button>
+      <button id="confirm-yes" value="confirm" class="primary" data-i18n="confirm"></button>
+    </form>
   </dialog>
   <dialog id="shutdown-dialog">
     <h2 id="shutdown-title"></h2>

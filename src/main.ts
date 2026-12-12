@@ -8,7 +8,6 @@ import {
   t,
   translate,
   errorText,
-  stateLabel,
   chineseInterfaceText,
   type Language,
 } from './i18n';
@@ -16,15 +15,26 @@ import { icons } from './icons';
 import { hasNonLocalSources } from './source-warning';
 import {
   adapterId,
-  commandHost,
   displayAddress,
   endpointAddresses,
   endpointAvailable,
-  groupMode,
+  isLinkLocal,
   isLoopback,
   type NetworkMode,
 } from './network';
-import type { Group, Device, Snapshot } from './types';
+import {
+  createGroup,
+  editGroup,
+  editSources,
+  effectiveGroup,
+  groupCommands,
+  selectMember,
+  selectNetwork,
+  type GroupDraft,
+  type NetworkSelection,
+} from './group-editor';
+import { createDeviceList, renderLocalDevices, type Discovery } from './ui/devices';
+import type { Device, Snapshot } from './types';
 import { $, dialog, esc } from './ui/dom';
 import { appMarkup } from './ui/template';
 import { confirmAction, initializeDialogs } from './ui/dialogs';
@@ -33,51 +43,57 @@ import { createHelp } from './ui/help';
 import { createActivity } from './ui/activity';
 import './style.css';
 
-let data: Snapshot;
-let devices: Device[] = [];
-let draft: Group | null = null;
-let dirty = false;
-let protocolMode: NetworkMode = 'ipv4';
+let snapshot: Snapshot;
+let snapshotRequest = 0;
+let discovery: Discovery = { devices: [], connected: false, error: '' };
+let draft: GroupDraft | null = null;
 let busy = false;
-let adbError = '';
-let connected = false;
 let adbChecked = false;
 let refreshing = false;
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
-const runtime = () => data?.runtime.find((r) => r.id === draft?.id);
-const locked = () => Boolean(runtime());
+const runtime = () => snapshot?.runtime.find((r) => r.id === draft?.group.id);
+const isGroupEditLocked = () => Boolean(runtime());
 preferences();
 
 document.querySelector('#app')!.innerHTML = appMarkup;
 
 const activity = createActivity({
-  snapshot: () => data,
+  snapshot: () => snapshot,
   isBusy: () => busy,
   run: action,
   confirm: confirmAction,
-  onDeviceChanged: async (id) => {
-    await sync();
-    if (draft?.id === id)
-      draft.disabledMembers = [
-        ...(data.config.groups.find((g) => g.id === id)?.disabledMembers || []),
-      ];
-  },
+  onDeviceChanged: refreshSnapshot,
 });
+const renderDeviceList = createDeviceList((serial, selected) => {
+  if (!draft || busy || isGroupEditLocked()) return;
+  draft = selectMember(draft, serial, selected);
+  markDirty();
+}, openSettings);
 const about = createAbout(action);
 const help = createHelp(() => !dialog('shutdown-dialog').open);
 initializeDialogs();
 
+function clearSettingsError() {
+  $('settings-feedback').hidden = true;
+  $('settings-feedback').textContent = '';
+}
 function clearNotice() {
   clearTimeout(noticeTimer);
   $('notice').hidden = true;
   $('notice').textContent = '';
+  clearSettingsError();
 }
 function notify(text: string, error = false) {
   clearNotice();
-  const n = $('notice');
-  n.hidden = false;
-  n.className = error ? 'error' : 'success';
-  n.textContent = text;
+  if (error && dialog('settings-dialog').open) {
+    $('settings-feedback').textContent = text;
+    $('settings-feedback').hidden = false;
+    return;
+  }
+  const notice = $('notice');
+  notice.hidden = false;
+  notice.className = error ? 'error' : 'success';
+  notice.textContent = text;
   activity.feedback(text);
   if (!error) noticeTimer = setTimeout(clearNotice, 3000);
 }
@@ -97,31 +113,36 @@ async function action(fn: () => Promise<void>) {
     renderState();
   }
 }
-async function sync() {
-  data = await invoke<Snapshot>('snapshot');
-  $('firewall-controls').hidden = !data.automaticFirewall;
-  $('external-firewall-hint').hidden = data.automaticFirewall;
-  $('linux-adb-hint').hidden = data.automaticFirewall;
+async function refreshSnapshot() {
+  const request = ++snapshotRequest;
+  const next = await invoke<Snapshot>('snapshot');
+  if (request !== snapshotRequest) return;
+  snapshot = next;
+  $('firewall-controls').hidden = !snapshot.automaticFirewall;
+  $('external-firewall-hint').hidden = snapshot.automaticFirewall;
+  $('linux-adb-hint').hidden = snapshot.automaticFirewall;
   renderAddressOptions();
   renderSide();
   renderState();
   if (activity.isOpen()) await activity.refresh();
 }
 function markDirty() {
-  dirty = true;
+  if (!draft) return;
+  draft.dirty = true;
   clearNotice();
   renderSide();
   renderState();
 }
 function renderSide() {
-  if (!data) return;
-  const groups = data.config.groups.map((g) => (g.id === draft?.id ? draft : g));
-  if (draft && !groups.some((g) => g.id === draft!.id)) groups.push(draft);
+  if (!snapshot) return;
+  const selected = draft?.group;
+  const groups = snapshot.config.groups.map((g) => (g.id === selected?.id ? selected : g));
+  if (selected && !groups.some((g) => g.id === selected.id)) groups.push(selected);
   $('groups').innerHTML = groups
     .map((g) => {
-      const r = data.runtime.find((r) => r.id === g.id);
+      const r = snapshot.runtime.find((r) => r.id === g.id);
       const label = g.name;
-      return `<button class="group-item ${draft?.id === g.id ? 'selected' : ''}" data-group="${esc(g.id)}" title="${esc(label)}" aria-label="${esc(label)}"><span class="group-icon">▦</span><span><strong>${esc(g.name)}</strong><small>${t('deviceCount', { n: g.members.length })} · ${r ? t(r.status === 'running' ? 'running' : 'failed') : t('stopped')}</small></span><i class="dot ${r?.status === 'running' ? 'online' : ''}"></i></button>`;
+      return `<button class="group-item ${selected?.id === g.id ? 'selected' : ''}" data-group="${esc(g.id)}" title="${esc(label)}" aria-label="${esc(label)}"><span class="group-icon">▦</span><span><strong>${esc(g.name)}</strong><small>${t('deviceCount', { n: g.members.length })} · ${r ? t(r.status === 'running' ? 'running' : 'failed') : t('stopped')}</small></span><i class="dot ${r?.status === 'running' ? 'online' : ''}"></i></button>`;
     })
     .join('');
   $('groups')
@@ -130,13 +151,14 @@ function renderSide() {
   $('group-count').textContent = String(groups.length);
   $('group-entry').setAttribute('aria-label', `${t('groups')} ${groups.length}`);
   $('group-entry').classList.toggle('selected', !draft);
-  $('config-path').textContent = `${t('configPath')}: ${data.configPath}`;
+  $('config-path').textContent = `${t('configPath')}: ${snapshot.configPath}`;
   $('editor-header').hidden = !draft;
 }
 function renderAddressOptions() {
-  if (!draft || !data) return;
-  const id = adapterId(draft, data.interfaces);
-  const adapters = new Map(data.interfaces.map((i) => [i.id, i.name]));
+  if (!draft || !snapshot) return;
+  const { group, mode } = draft;
+  const id = adapterId(group, snapshot.interfaces);
+  const adapters = new Map(snapshot.interfaces.map((i) => [i.id, i.name]));
   if (!adapters.has(id)) adapters.set(id, t('unavailableAddress'));
   $('adapter').innerHTML = [...adapters]
     .map(
@@ -145,13 +167,13 @@ function renderAddressOptions() {
     )
     .join('');
   $<HTMLSelectElement>('adapter').value = id;
-  $<HTMLSelectElement>('network-mode').value = protocolMode;
-  const rows = data.interfaces.filter((i) => i.id === id);
+  $<HTMLSelectElement>('network-mode').value = mode;
+  const rows = snapshot.interfaces.filter((i) => i.id === id);
   const options = (family: 'ipv4' | 'ipv6', selected: string) => {
     const candidates = rows.filter((i) => i.family === family);
     const choices = candidates.map(
       (i) =>
-        `<option value="${esc(i.address)}" ${i.available ? '' : 'disabled'}>${esc(i.address)}${i.available ? '' : ` · ${t(i.reason as Parameters<typeof t>[0])}`}</option>`,
+        `<option value="${esc(i.address)}" ${i.available ? '' : 'disabled'}>${esc(i.address)}${i.reason ? ` · ${t(i.reason)}` : ''}</option>`,
     );
     if (!candidates.some((i) => i.address === selected))
       choices.unshift(
@@ -159,40 +181,30 @@ function renderAddressOptions() {
       );
     return choices.join('');
   };
-  $('address-label').textContent = protocolMode === 'ipv6' ? 'IPv6' : 'IPv4';
-  $('address').innerHTML = options(protocolMode === 'ipv6' ? 'ipv6' : 'ipv4', draft.address);
-  $<HTMLSelectElement>('address').value = draft.address;
-  $('ipv6-address-field').hidden = protocolMode !== 'dual';
-  $('ipv6-address').innerHTML = options('ipv6', draft.ipv6Address || '');
-  $<HTMLSelectElement>('ipv6-address').value = draft.ipv6Address || '';
+  $('address-label').textContent = mode === 'ipv6' ? 'IPv6' : 'IPv4';
+  $('address').innerHTML = options(mode === 'ipv6' ? 'ipv6' : 'ipv4', group.address);
+  $<HTMLSelectElement>('address').value = group.address;
+  $('ipv6-address-field').hidden = mode !== 'dual';
+  $('ipv6-address').innerHTML = options('ipv6', group.ipv6Address || '');
+  $<HTMLSelectElement>('ipv6-address').value = group.ipv6Address || '';
   const status = ['ipv4', 'ipv6']
     .map(
       (family) =>
         `${family === 'ipv4' ? 'IPv4' : 'IPv6'}: ${t(rows.some((i) => i.family === family && i.available) ? 'networkReady' : 'noUsableAddress')}`,
     )
     .join(' · ');
-  $('network-status').textContent = data.networkError ? errorText(data.networkError) : status;
+  $('network-status').textContent = snapshot.networkError
+    ? errorText(snapshot.networkError)
+    : status;
   $('network-status').classList.toggle(
     'source-warning',
-    !endpointAvailable(draft, data.interfaces, protocolMode),
+    !endpointAvailable(group, snapshot.interfaces, mode),
   );
-  $('link-local-hint').hidden = !endpointAddresses(draft).some((a) => /^fe[89ab]/i.test(a));
+  $('link-local-hint').hidden = !endpointAddresses(group).some(isLinkLocal);
 }
-function selectNetwork(id: string, mode: NetworkMode) {
+function changeNetwork(selection: NetworkSelection) {
   if (!draft) return;
-  const rows = data.interfaces.filter((i) => i.id === id && i.available);
-  const choose = (family: 'ipv4' | 'ipv6') =>
-    rows.find((i) => i.family === family && endpointAddresses(draft!).includes(i.address)) ??
-    rows.find((i) => i.family === family && !/^fe[89ab]/i.test(i.address)) ??
-    rows.find((i) => i.family === family);
-  protocolMode = mode;
-  draft.interfaceName = id;
-  const primary = choose(mode === 'ipv6' ? 'ipv6' : 'ipv4');
-  const secondary = mode === 'dual' ? choose('ipv6') : undefined;
-  draft.address = primary?.address || '';
-  draft.ipv6Address = secondary?.address;
-  draft.sources = [primary?.cidr, secondary?.cidr].filter((s): s is string => !!s);
-  dirty = true;
+  draft = selectNetwork(draft, snapshot.interfaces, selection);
   clearNotice();
   renderEditor();
 }
@@ -200,9 +212,10 @@ function renderEditor() {
   $('welcome').hidden = !!draft;
   $('workspace').hidden = !draft;
   if (draft) {
-    $<HTMLInputElement>('group-name').value = draft.name;
-    $<HTMLInputElement>('port').value = String(draft.port);
-    $<HTMLTextAreaElement>('sources').value = draft.sources.join('\n');
+    const { group } = draft;
+    $<HTMLInputElement>('group-name').value = group.name;
+    $<HTMLInputElement>('port').value = String(group.port);
+    $<HTMLTextAreaElement>('sources').value = group.sources.join('\n');
     renderAddressOptions();
     renderDevices();
   }
@@ -210,72 +223,20 @@ function renderEditor() {
   renderState();
 }
 function renderDevices() {
-  if (!draft) return;
-  const list = [...devices];
-  draft.members
-    .filter((s) => !list.some((d) => d.serial === s))
-    .forEach((serial) =>
-      list.push({ serial, state: 'absent', model: '', transportId: '', kind: '' }),
-    );
-  $('devices').innerHTML = list.length
-    ? list
-        .map(
-          (d) =>
-            `<label class="device-row"><input type="checkbox" data-serial="${esc(d.serial)}" ${draft!.members.includes(d.serial) ? 'checked' : ''} ${locked() ? 'disabled' : ''}><span class="device-icon">${icons.devices}</span><span class="device-name"><strong>${esc(d.model || (d.state === 'absent' ? t('assigned') : d.serial))}</strong><code>${esc(d.serial)}</code></span><span class="device-state ${d.state === 'device' ? 'ready' : ''}">${esc(stateLabel(d.state))}</span></label>`,
-        )
-        .join('')
-    : `<div class="empty"><strong>${t(connected ? 'noDevices' : 'adbOffline')}</strong><p>${connected ? t('connectDevice') : esc(errorText(adbError || t('noUpstream')))}</p><button id="empty-settings" class="text-btn">${t('openSettings')}</button></div>`;
-  $('devices')
-    .querySelectorAll<HTMLInputElement>('[data-serial]')
-    .forEach(
-      (input) =>
-        (input.onchange = () => {
-          if (!draft) return;
-          const s = input.dataset.serial!;
-          draft.members = input.checked
-            ? [...new Set([...draft.members, s])]
-            : draft.members.filter((m) => m !== s);
-          draft.disabledMembers = (draft.disabledMembers || []).filter((m) =>
-            draft!.members.includes(m),
-          );
-          markDirty();
-        }),
-    );
-  if ($('empty-settings')) $('empty-settings').onclick = openSettings;
-}
-function renderLocalDevices() {
-  $('adb-status').textContent = t('localDevices');
-  $('device-count').textContent = String(devices.length);
-  $('device-entry').setAttribute('aria-label', `${t('localDevices')} ${devices.length}`);
-  $('device-entry').title = connected ? t('localDevices') : t('adbOffline');
-  $('device-entry').classList.toggle('adb-offline', !connected);
-  $('local-count').textContent = String(devices.length);
-  $('local-device-list').innerHTML = devices.length
-    ? `<table><thead><tr><th>${t('model')}</th><th>${t('serial')}</th><th>${t('state')}</th><th>${t('transport')}</th></tr></thead><tbody>${devices.map((d) => `<tr><td>${esc(d.model || '—')}</td><td><code>${esc(d.serial)}</code></td><td><span class="device-state ${d.state === 'device' ? 'ready' : ''}">${esc(stateLabel(d.state))}</span></td><td>${t(d.kind === 'usb' ? 'usb' : 'localTransport')}</td></tr>`).join('')}</tbody></table>`
-    : `<div class="empty"><strong>${t(connected ? 'noDevices' : 'adbOffline')}</strong><p>${connected ? t('connectDevice') : esc(errorText(adbError || t('noUpstream')))}</p></div>`;
-}
-function commands() {
-  if (!draft) return [];
-  const serial = draft.members[0];
-  const arg = serial ? `"${serial.replace(/["`$\\]/g, '')}"` : 'SERIAL';
-  return endpointAddresses(draft)
-    .filter(Boolean)
-    .flatMap((address) => {
-      const base = `adb -H ${commandHost(address)} -P ${draft!.port}`;
-      return [`${base} devices -l`, `${base} -s ${arg} shell`];
-    });
+  if (draft) renderDeviceList(discovery, draft.group.members, isGroupEditLocked() || busy);
 }
 function renderState() {
   if (activity.isOpen()) activity.render();
-  $('source-warning').hidden = !draft || !hasNonLocalSources(draft.sources);
-  if (!data || !draft) return;
+  $('source-warning').hidden = !draft || !hasNonLocalSources(draft.group.sources);
+  if (!snapshot || !draft) return;
+  const { group, mode, dirty } = draft;
   const r = runtime();
   const running = r?.status === 'running';
-  const disabled = locked();
+  const disabled = isGroupEditLocked();
   $('group-state').hidden = !r;
   $('group-state').textContent = r ? t(running ? 'running' : 'failed') : '';
   $('group-state').className = `badge ${running ? 'active' : ''}`;
-  $('member-count').textContent = t('selectedCount', { n: draft.members.length });
+  $('member-count').textContent = t('selectedCount', { n: group.members.length });
   for (const id of [
     'group-name',
     'port',
@@ -290,23 +251,23 @@ function renderState() {
     .querySelectorAll<HTMLInputElement>('input')
     .forEach((e) => (e.disabled = disabled || busy));
   const networkAvailable =
-    !data.networkError && endpointAvailable(draft, data.interfaces, protocolMode);
+    !snapshot.networkError && endpointAvailable(group, snapshot.interfaces, mode);
   $<HTMLButtonElement>('save').disabled = disabled || busy || !dirty || !networkAvailable;
   $<HTMLButtonElement>('toggle').disabled = busy || (!r && !networkAvailable);
   $('toggle').textContent = t(r ? 'stop' : dirty ? 'saveStart' : 'start');
   $('toggle').className = r ? 'stop-button' : 'primary';
   $<HTMLButtonElement>('delete-group').disabled = busy;
   $<HTMLButtonElement>('firewall-add').disabled =
-    busy || (locked() && dirty) || !networkAvailable || isLoopback(draft.address);
+    busy || (disabled && dirty) || !networkAvailable || isLoopback(group.address);
   $<HTMLButtonElement>('firewall-remove').disabled =
-    busy || !data.config.groups.some((g) => g.id === draft!.id);
+    busy || !snapshot.config.groups.some((g) => g.id === group.id);
   $('group-state').title = disabled ? t('editStopped') : '';
-  const cmd = commands();
-  $('connection').innerHTML = `${endpointAddresses(draft)
+  const cmd = groupCommands(effectiveGroup(draft, snapshot.config));
+  $('connection').innerHTML = `${endpointAddresses(group)
     .filter(Boolean)
     .map(
       (address) =>
-        `<div class="endpoint"><span>${t(isLoopback(address) ? 'localOnly' : 'endpoint')}</span><strong>${esc(displayAddress(address))}<em>:${draft!.port}</em></strong><small>${t(running ? 'listening' : 'notListening')}</small></div>`,
+        `<div class="endpoint"><span>${t(isLoopback(address) ? 'localOnly' : 'endpoint')}</span><strong>${esc(displayAddress(address))}<em>:${group.port}</em></strong><small>${t(running ? 'listening' : 'notListening')}</small></div>`,
     )
     .join(
       '',
@@ -327,7 +288,7 @@ function renderState() {
     ? sessions
         .map(
           (s) =>
-            `<div class="session"><i class="dot online"></i><div><code>${esc(s.peer)}</code><small>${esc(s.serial === '协商中' ? (language === 'zh' ? '协商中' : 'Negotiating') : s.serial)} · ${new Date(s.since * 1000).toLocaleTimeString(language === 'zh' ? 'zh-CN' : 'en-US')}</small></div></div>`,
+            `<div class="session"><i class="dot online"></i><div><code>${esc(s.peer)}</code><small>${esc(s.serial ?? t('negotiating'))} · ${new Date(s.since * 1000).toLocaleTimeString(language === 'zh' ? 'zh-CN' : 'en-US')}</small></div></div>`,
         )
         .join('')
     : `<div class="small-empty">${t(running ? 'noConnections' : 'startForConnections')}</div>`;
@@ -338,7 +299,7 @@ function applyLanguage() {
   renderState();
   renderDevices();
   renderAddressOptions();
-  renderLocalDevices();
+  renderLocalDevices(discovery);
   about.render();
   help.render();
   activity.render();
@@ -370,98 +331,76 @@ function applyLanguage() {
   });
 }
 async function mayDiscard() {
-  return !dirty || (await confirmAction(t('discardTitle'), t('discardText')));
+  return !draft?.dirty || (await confirmAction(t('discardTitle'), t('discardText')));
 }
 async function selectGroup(id: string) {
-  if (busy || draft?.id === id || !(await mayDiscard())) return;
-  const g = data.config.groups.find((g) => g.id === id);
-  if (!g) return;
-  draft = structuredClone(g);
-  protocolMode = groupMode(draft);
-  dirty = false;
+  if (busy || draft?.group.id === id || !(await mayDiscard())) return;
+  const group = snapshot.config.groups.find((g) => g.id === id);
+  if (!group) return;
+  draft = editGroup(group);
   clearNotice();
   renderEditor();
 }
 async function newGroup() {
-  if (busy || !data || !(await mayDiscard())) return;
-  const usable = data.interfaces.filter((i) => i.available);
-  const iface =
-    usable.find(
-      (i) => i.family === 'ipv4' && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(i.address),
-    ) ??
-    usable.find((i) => i.id !== 'loopback') ??
-    usable[0];
-  if (!iface) {
+  if (busy || !snapshot || !(await mayDiscard())) return;
+  const next = createGroup(snapshot.config, snapshot.interfaces, t('newName'), crypto.randomUUID());
+  if (!next) {
     notify(t('noUsableAddress'), true);
     return;
   }
-  protocolMode = iface.family;
-  let port = 15037;
-  while (data.config.groups.some((g) => g.port === port)) port++;
-  draft = {
-    id: crypto.randomUUID(),
-    name: t('newName'),
-    address: iface.address,
-    interfaceName: iface.id,
-    port,
-    sources: [iface.cidr],
-    members: [],
-  };
-  dirty = true;
+  draft = next;
   clearNotice();
   renderEditor();
   $('group-name').focus();
 }
 async function save() {
   if (!draft) return;
-  const config = structuredClone(data.config);
-  const i = config.groups.findIndex((g) => g.id === draft!.id);
-  if (i < 0) config.groups.push(structuredClone(draft));
-  else config.groups[i] = structuredClone(draft);
+  const config = structuredClone(snapshot.config);
+  const group = effectiveGroup(draft, config);
+  const index = config.groups.findIndex((g) => g.id === group.id);
+  if (index < 0) config.groups.push(group);
+  else config.groups[index] = group;
   await invoke('save_config', { config });
-  dirty = false;
-  await sync();
+  draft = editGroup(group);
+  await refreshSnapshot();
   renderEditor();
 }
 function renderAdbWarning() {
-  const visible = adbChecked && !connected;
+  const visible = adbChecked && !discovery.connected;
   $('adb-warning').hidden = !visible;
   document.body.classList.toggle('has-adb-warning', visible);
 }
 async function refreshDevices() {
-  if (refreshing || !data) return;
+  if (refreshing || !snapshot) return;
   refreshing = true;
-  const port = data.config.upstreamPort;
+  const port = snapshot.config.upstreamPort;
   try {
     const list = await invoke<Device[]>('discover');
-    if (data.config.upstreamPort === port) {
-      devices = list;
-      connected = true;
-      adbError = '';
+    if (snapshot.config.upstreamPort === port) {
+      discovery = { devices: list, connected: true, error: '' };
     }
   } catch (e) {
-    if (data.config.upstreamPort === port) {
-      connected = false;
-      adbError = String(e);
-      devices = [];
+    if (snapshot.config.upstreamPort === port) {
+      discovery = { devices: [], connected: false, error: String(e) };
     }
   } finally {
     refreshing = false;
   }
-  if (data.config.upstreamPort !== port) {
+  if (snapshot.config.upstreamPort !== port) {
     await refreshDevices();
     return;
   }
   adbChecked = true;
   renderDevices();
-  renderLocalDevices();
+  renderLocalDevices(discovery);
   renderAdbWarning();
 }
 function openSettings() {
-  if (!data) return;
+  if (!snapshot) return;
   dialog('local-devices-dialog').close();
-  $<HTMLInputElement>('adb-path').value = data.config.adbPath;
-  $<HTMLInputElement>('upstream-port').value = String(data.config.upstreamPort);
+  clearSettingsError();
+  $<HTMLInputElement>('adb-path').value = snapshot.config.adbPath;
+  $<HTMLInputElement>('upstream-port').value = String(snapshot.config.upstreamPort);
   dialog('settings-dialog').showModal();
 }
 $('new-bottom').onclick = () => void newGroup();
@@ -471,12 +410,11 @@ $('group-entry').onclick = () =>
   void action(async () => {
     if (!(await mayDiscard())) return;
     draft = null;
-    dirty = false;
     renderEditor();
   });
 $('close-settings').onclick = () => dialog('settings-dialog').close();
 $('device-entry').onclick = () => {
-  renderLocalDevices();
+  renderLocalDevices(discovery);
   dialog('local-devices-dialog').showModal();
 };
 $('close-devices').onclick = () => dialog('local-devices-dialog').close();
@@ -516,65 +454,38 @@ $('theme-toggle').onclick = () => {
   preferences({ theme: theme === 'light' ? 'dark' : 'light' });
   applyLanguage();
 };
-for (const id of ['local-refresh'])
-  $(id).onclick = () =>
-    void action(async () => {
-      await refreshDevices();
-      await sync();
-      if (!connected) notify(errorText(adbError), true);
-    });
+$('local-refresh').onclick = () =>
+  void action(async () => {
+    await refreshDevices();
+    await refreshSnapshot();
+    if (!discovery.connected) notify(errorText(discovery.error), true);
+  });
 $('group-name').oninput = () => {
   if (draft) {
-    draft.name = $<HTMLInputElement>('group-name').value;
+    draft.group.name = $<HTMLInputElement>('group-name').value;
     markDirty();
   }
 };
 $('port').oninput = () => {
   if (draft) {
-    draft.port = Number($<HTMLInputElement>('port').value);
+    draft.group.port = Number($<HTMLInputElement>('port').value);
     markDirty();
   }
 };
 $('sources').oninput = () => {
-  if (draft) {
-    draft.sources = $<HTMLTextAreaElement>('sources')
-      .value.split(/[,;\s]+/)
-      .filter(Boolean);
-    markDirty();
-  }
+  if (!draft) return;
+  draft = editSources(draft, $<HTMLTextAreaElement>('sources').value);
+  markDirty();
 };
-$('adapter').onchange = () => selectNetwork($<HTMLSelectElement>('adapter').value, protocolMode);
-$('network-mode').onchange = () => {
-  if (draft)
-    selectNetwork(
-      adapterId(draft, data.interfaces),
-      $<HTMLSelectElement>('network-mode').value as NetworkMode,
-    );
-};
+$('adapter').onchange = () => changeNetwork({ adapter: $<HTMLSelectElement>('adapter').value });
+$('network-mode').onchange = () =>
+  changeNetwork({ mode: $<HTMLSelectElement>('network-mode').value as NetworkMode });
 for (const field of ['address', 'ipv6-address'])
-  $(field).onchange = () => {
-    if (!draft) return;
-    const address = $<HTMLSelectElement>(field).value;
-    // Keep legacy callers selecting an address able to identify its adapter.
-    const row = data.interfaces.find(
-      (i) =>
-        i.address === address &&
-        (i.id === adapterId(draft!, data.interfaces) || !draft!.interfaceName),
-    );
-    if (field === 'address') draft.address = address;
-    else draft.ipv6Address = address || undefined;
-    if (row) draft.interfaceName = row.id;
-    draft.sources = endpointAddresses(draft)
-      .map(
-        (a) =>
-          data.interfaces.find(
-            (i) => i.address === a && i.id === adapterId(draft!, data.interfaces),
-          )?.cidr,
-      )
-      .filter((s): s is string => !!s);
-    markDirty();
-    renderEditor();
-  };
+  $(field).onchange = () =>
+    changeNetwork({
+      field: field === 'address' ? 'address' : 'ipv6Address',
+      address: $<HTMLSelectElement>(field).value,
+    });
 $('save').onclick = () =>
   void action(async () => {
     await save();
@@ -584,14 +495,14 @@ $('toggle').onclick = () =>
   void action(async () => {
     if (!draft) return;
     if (runtime()) {
-      await invoke('stop_group', { id: draft.id });
+      await invoke('stop_group', { id: draft.group.id });
       notify(t('sharingStopped'));
     } else {
-      if (dirty) await save();
-      await invoke('start_group', { id: draft.id });
+      if (draft.dirty) await save();
+      await invoke('start_group', { id: draft.group.id });
       notify(t('sharingStarted'));
     }
-    await sync();
+    await refreshSnapshot();
     renderEditor();
   });
 $('delete-group').onclick = async () => {
@@ -599,27 +510,23 @@ $('delete-group').onclick = async () => {
     !draft ||
     !(await confirmAction(
       t('deleteTitle'),
-      t(data.automaticFirewall ? 'deleteText' : 'deleteTextManual'),
+      t(snapshot.automaticFirewall ? 'deleteText' : 'deleteTextManual'),
     ))
   )
     return;
   void action(async () => {
     clearNotice();
     try {
-      if (data.config.groups.some((g) => g.id === draft!.id))
-        await invoke('delete_group', { id: draft!.id });
+      if (snapshot.config.groups.some((g) => g.id === draft!.group.id))
+        await invoke('delete_group', { id: draft!.group.id });
     } catch (e) {
-      await sync();
+      await refreshSnapshot();
       renderEditor();
       throw e;
     }
     draft = null;
-    dirty = false;
-    await sync();
-    if (data.config.groups[0]) {
-      draft = structuredClone(data.config.groups[0]);
-      protocolMode = groupMode(draft);
-    }
+    await refreshSnapshot();
+    if (snapshot.config.groups[0]) draft = editGroup(snapshot.config.groups[0]);
     renderEditor();
   });
 };
@@ -627,21 +534,23 @@ for (const remove of [false, true])
   $(remove ? 'firewall-remove' : 'firewall-add').onclick = () =>
     void action(async () => {
       if (!draft) return;
-      if (!remove && dirty) await save();
+      if (!remove && draft.dirty) await save();
       try {
-        await invoke('firewall', { id: draft.id, remove });
+        await invoke('firewall', { id: draft.group.id, remove });
         notify(t(remove ? 'ruleRemoved' : 'ruleAdded'));
       } finally {
-        await sync();
+        await refreshSnapshot();
         renderEditor();
       }
     });
+$('settings-form').oninput = clearSettingsError;
 async function saveSettings() {
-  const config = structuredClone(data.config);
+  clearSettingsError();
+  const config = structuredClone(snapshot.config);
   config.adbPath = $<HTMLInputElement>('adb-path').value.trim();
   config.upstreamPort = Number($<HTMLInputElement>('upstream-port').value);
   await invoke('save_config', { config });
-  await sync();
+  await refreshSnapshot();
 }
 $('settings-form').onsubmit = (e) => {
   e.preventDefault();
@@ -693,28 +602,28 @@ async function boot() {
       $('shutdown-title').textContent = t(payload.error ? 'exitFailed' : 'exiting');
       $('shutdown-text').textContent = payload.error
         ? `${t('exitError')} ${errorText(payload.error)}`
-        : t(data?.automaticFirewall ? 'exitPending' : 'exitPendingManual');
+        : t(snapshot?.automaticFirewall ? 'exitPending' : 'exitPendingManual');
       $('shutdown-actions').hidden = !payload.error;
       if (!dialog('shutdown-dialog').open) dialog('shutdown-dialog').showModal();
       if (payload.error) {
-        await sync();
+        await refreshSnapshot();
         renderEditor();
       }
     });
-    await sync();
-    if (data.configError)
-      notify(`${t('configFailed')}: ${errorText(data.configError)} (${data.configPath})`, true);
-    if (data.config.groups[0]) {
-      draft = structuredClone(data.config.groups[0]);
-      protocolMode = groupMode(draft);
-    }
+    await refreshSnapshot();
+    if (snapshot.configError)
+      notify(
+        `${t('configFailed')}: ${errorText(snapshot.configError)} (${snapshot.configPath})`,
+        true,
+      );
+    if (snapshot.config.groups[0]) draft = editGroup(snapshot.config.groups[0]);
     renderEditor();
     await refreshDevices();
   } catch (e) {
     notify(`${t('initializingFailed')}: ${errorText(e)}`, true);
   }
   setInterval(() => {
-    if (!busy) void sync().catch((e) => notify(errorText(e), true));
+    if (!busy) void refreshSnapshot().catch((e) => notify(errorText(e), true));
   }, 2000);
   setInterval(() => {
     if (!busy) void refreshDevices();

@@ -173,11 +173,9 @@ impl App {
         if !remove {
             crate::network::check_group(&group)?;
         }
-        let group_id = id.to_owned();
-        let id = id.to_owned();
         let result = tokio::task::spawn_blocking(move || {
             if remove {
-                firewall.remove_group(&id)
+                firewall.remove_group(&group.id)
             } else {
                 firewall.apply(&group)
             }
@@ -185,7 +183,7 @@ impl App {
         .await
         .map_err(|e| e.to_string())?;
         self.logs.lock().unwrap().event(
-            Some(&group_id),
+            Some(id),
             None,
             None,
             if result.is_err() {
@@ -288,6 +286,11 @@ pub fn config_path(handle: &tauri::AppHandle) -> Result<PathBuf, tauri::Error> {
 }
 #[tauri::command]
 pub async fn snapshot(app: State<'_, App>) -> Result<Snapshot, String> {
+    // Adapter enumeration and socket probes need no configuration lock.
+    let (interfaces, network_error) = match interfaces() {
+        Ok(list) => (list, None),
+        Err(error) => (vec![], Some(error)),
+    };
     let inner = app.inner.lock().await;
     let runtime = inner
         .running
@@ -303,10 +306,6 @@ pub async fn snapshot(app: State<'_, App>) -> Result<Snapshot, String> {
             sessions: r.sessions.lock().unwrap().values().cloned().collect(),
         })
         .collect();
-    let (interfaces, network_error) = match interfaces() {
-        Ok(list) => (list, None),
-        Err(error) => (vec![], Some(error)),
-    };
     Ok(Snapshot {
         config: inner.config.clone(),
         runtime,
@@ -321,15 +320,35 @@ pub async fn snapshot(app: State<'_, App>) -> Result<Snapshot, String> {
 pub async fn discover(app: State<'_, App>) -> Result<Vec<protocol::Device>, String> {
     app.discover_devices().await
 }
+// Keep forwarding existing validation diagnostics verbatim. Decisions owned by
+// the settings commands have stable IPC codes, independent of the UI language.
+#[derive(Debug, Serialize)]
+#[serde(tag = "code", content = "detail", rename_all = "camelCase")]
+pub enum SettingsError {
+    DeleteGroupRequired,
+    UpstreamInUse,
+    GroupInUse,
+    AdbTimeout,
+    AdbStartFailed(String),
+    #[serde(untagged)]
+    Message(String),
+}
+
+impl From<String> for SettingsError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
 #[tauri::command]
-pub async fn save_config(config: Config, app: State<'_, App>) -> Result<(), String> {
+pub async fn save_config(config: Config, app: State<'_, App>) -> Result<(), SettingsError> {
     if let Some(error) = &app.config_error {
         return Err(format!(
             "原配置无法读取，为避免覆盖，请修复或移走 {} 后重启：{error}",
             app.path.display()
-        ));
+        )
+        .into());
     }
-    config.validate()?;
     let mut inner = app.inner.lock().await;
     app.ensure_open()?;
     if inner
@@ -338,18 +357,19 @@ pub async fn save_config(config: Config, app: State<'_, App>) -> Result<(), Stri
         .iter()
         .any(|old| !config.groups.iter().any(|new| new.id == old.id))
     {
-        return Err("请使用删除共享组操作".into());
+        return Err(SettingsError::DeleteGroupRequired);
     }
     if !inner.running.is_empty() && config.upstream_port != inner.config.upstream_port {
-        return Err("请先停止全部共享，再修改上游端口".into());
+        return Err(SettingsError::UpstreamInUse);
     }
     for id in inner.running.keys() {
         let before = inner.config.groups.iter().find(|g| &g.id == id);
         let after = config.groups.iter().find(|g| &g.id == id);
         if before != after {
-            return Err("请先停止该组，再修改或删除".into());
+            return Err(SettingsError::GroupInUse);
         }
     }
+    // All persistence paths validate in model::save before writing.
     model::save(&app.path, &config)?;
     {
         let mut history = app.logs.lock().unwrap();
@@ -375,7 +395,7 @@ pub async fn stop_group(id: String, app: State<'_, App>) -> Result<(), String> {
     app.stop_group(&id).await
 }
 #[tauri::command]
-pub async fn start_adb(app: State<'_, App>) -> Result<(), String> {
+pub async fn start_adb(app: State<'_, App>) -> Result<(), SettingsError> {
     let inner = app.inner.lock().await;
     app.ensure_open()?;
     let path = inner.config.adb_path.clone();
@@ -391,12 +411,18 @@ pub async fn start_adb(app: State<'_, App>) -> Result<(), String> {
             .await
     })
     .await
-    .map_err(|_| "启动 ADB 超时".to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|_| SettingsError::AdbTimeout)?
+    .map_err(|e| SettingsError::AdbStartFailed(e.to_string()))?;
     if result.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&result.stderr).to_string())
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let detail = if stderr.trim().is_empty() {
+            result.status.to_string()
+        } else {
+            stderr.trim().to_owned()
+        };
+        Err(SettingsError::AdbStartFailed(detail))
     }
 }
 
@@ -468,4 +494,26 @@ pub async fn export_history(handle: tauri::AppHandle, content: String) -> Result
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsError;
+    use serde_json::{json, to_value};
+
+    #[test]
+    fn settings_errors_use_stable_codes_and_keep_existing_validation_messages() {
+        assert_eq!(
+            to_value(SettingsError::UpstreamInUse).unwrap(),
+            json!({"code": "upstreamInUse"})
+        );
+        assert_eq!(
+            to_value(SettingsError::AdbStartFailed("test".into())).unwrap(),
+            json!({"code": "adbStartFailed","detail":"test"})
+        );
+        assert_eq!(
+            to_value(SettingsError::from(String::from("validation"))).unwrap(),
+            json!("validation")
+        );
+    }
 }

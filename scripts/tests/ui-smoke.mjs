@@ -1,6 +1,12 @@
 import { root, prepareWorkspace, runCommand } from './support.mjs';
 // Tests the actual Tauri WebView via its temporary loopback CDP endpoint.
 import { chromium, expect } from '@playwright/test';
+import {
+  checkDeviceEditing,
+  checkSettingsError,
+  checkInterruptedConfirmation,
+  closeTestWindow,
+} from './editor-ui.mjs';
 import { fixture, freePort, Reader, pack } from './fixture.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -427,12 +433,14 @@ try {
   assert.equal(saved.groups[0].name, '原型交互测试');
   assert(saved.groups[0].members.includes('SIM-RETURN'));
   console.log('PASS atomic save persists intended group');
+  await checkDeviceEditing(page, lab, file, port);
   await page.locator('#toggle').click();
   await expect(page.locator('#group-state')).toContainText('共享中');
   await expect(name).toBeDisabled();
   await page.locator('.copy').first().click();
   await expect(page.locator('#notice')).toHaveText('命令已复制');
   console.log('PASS start locks editor and command copy succeeds');
+  await checkSettingsError(page, offlinePort);
   held = net.connect({ host: '127.0.0.1', port });
   const reader = new Reader(held);
   await once(held, 'connect');
@@ -637,7 +645,7 @@ try {
   await expect(page.locator('#network-status')).toContainText('IPv6: 地址可用');
   await page.locator('#network-mode').selectOption('ipv6');
   await expect(page.locator('#address')).toHaveValue('::1');
-  await expect(page.locator('#sources')).toHaveValue('::1/128');
+  await expect(page.locator('#sources')).toHaveValue('127.0.0.1\n::1/128');
   await expect(page.locator('#connection code').first()).toContainText('-H "[::1]"');
   await expect(page.locator('#firewall-add')).toBeDisabled();
   await page.locator('#save').click();
@@ -659,6 +667,7 @@ try {
   const dualConfig = JSON.parse(await readFile(file, 'utf8')).groups[0];
   assert.equal(dualConfig.ipv6Address, '::1');
   assert.equal(dualConfig.interfaceName, 'loopback');
+  assert.deepEqual(dualConfig.sources, ['127.0.0.1', '::1/128']);
   await page.locator('#toggle').click();
   await expect(page.locator('#group-state')).toContainText('共享中');
   for (const id of ['adapter', 'network-mode', 'ipv6-address'])
@@ -708,6 +717,7 @@ try {
     'PASS IPv6-only/dual save/start/reload, bracketed commands, mode locking and missing-family prevention',
   );
 
+  await checkInterruptedConfirmation(page, ledger, proc.pid);
   await page.locator('#settings').click();
   await expect(page.locator('#upstream-port')).toHaveValue(String(lab.port));
   await page.locator('#close-settings').click();
@@ -718,12 +728,7 @@ try {
   await writeFile(ledger, 'broken');
   // WM_CLOSE exercises Tauri's native ExitRequested shutdown path; it does not kill
   // the process. Only the process created by this test is targeted.
-  await runCommand('powershell.exe', [
-    '-NoProfile',
-    '-NonInteractive',
-    '-Command',
-    `(Get-Process -Id ${proc.pid}).CloseMainWindow() | Out-Null`,
-  ]);
+  await closeTestWindow(proc.pid);
   await expect(page.locator('#shutdown-title')).toHaveText('退出未完成');
   assert(!exited, 'Cleanup failure must retain native window');
   await expect(page.locator('#shutdown-text')).toContainText('规则清理未完成');

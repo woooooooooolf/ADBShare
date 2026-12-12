@@ -124,17 +124,18 @@ impl Config {
             if uuid::Uuid::parse_str(&g.id).is_err() || !ids.insert(&g.id) {
                 return Err("分组 ID 无效或重复".into());
             }
+            let addresses = g.addresses();
             if g.name.trim().is_empty()
                 || g.port == 0
                 || g.port == self.upstream_port
-                || g.addresses().iter().any(|ip| {
+                || addresses.iter().any(|ip| {
                     ip.is_unspecified()
                         || ip.is_multicast()
                         || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
                         || matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
                 })
                 || (g.ipv6_address.is_some() && !g.address.is_ipv4())
-                || g.addresses()
+                || addresses
                     .iter()
                     .any(|ip| ip.is_loopback() != g.address.is_loopback())
             {
@@ -145,17 +146,20 @@ impl Config {
             if g.sources.is_empty() {
                 return Err("至少需要一个允许的来源地址或网段".into());
             }
-            for s in &g.sources {
-                Network::parse(s)?;
-            }
-            for ip in g.addresses() {
-                if !g
-                    .sources
-                    .iter()
-                    .any(|s| Network::parse(s).is_ok_and(|n| n.is_ipv6() == ip.is_ipv6()))
-                {
-                    return Err("每个监听协议至少需要一个同协议的来源地址或网段".into());
+            let mut has_ipv4 = false;
+            let mut has_ipv6 = false;
+            for source in &g.sources {
+                if Network::parse(source)?.is_ipv6() {
+                    has_ipv6 = true;
+                } else {
+                    has_ipv4 = true;
                 }
+            }
+            if addresses.iter().any(|ip| match ip {
+                IpAddr::V4(_) => !has_ipv4,
+                IpAddr::V6(_) => !has_ipv6,
+            }) {
+                return Err("每个监听协议至少需要一个同协议的来源地址或网段".into());
             }
             if g.disabled_members.iter().any(|s| !g.members.contains(s)) {
                 return Err("禁用设备必须属于当前组".into());
@@ -193,16 +197,27 @@ pub fn load(path: &Path) -> Result<Config, String> {
     config.validate()?;
     Ok(config)
 }
+
+/// Write and flush JSON beside its destination so callers can atomically persist
+/// the temporary file with their own error context.
+pub(crate) fn stage_json(
+    dir: &Path,
+    value: &impl Serialize,
+) -> Result<tempfile::NamedTempFile, String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    file.write_all(&serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 pub fn save(path: &Path, config: &Config) -> Result<(), String> {
     config.validate()?;
     let dir = path.parent().ok_or("无效配置路径")?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    use std::io::Write;
-    file.write_all(&serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    file.as_file().sync_all().map_err(|e| e.to_string())?;
-    file.persist(path)
+    stage_json(dir, config)?
+        .persist(path)
         .map_err(|e| format!("配置保存失败：{e}"))?;
     Ok(())
 }
@@ -219,6 +234,8 @@ mod tests {
         let single = Network::parse("2001:db8::abcd").unwrap();
         assert!(single.contains("2001:db8::abcd".parse().unwrap()));
         assert!(!single.contains("2001:db8::abce".parse().unwrap()));
+        let mixed = Network::parse("2001:db8::192.0.2.1").unwrap();
+        assert_eq!(mixed.canonical(), "2001:db8::c000:201/128");
         let all = Network::parse("::/0").unwrap();
         assert!(all.is_all());
         assert!(all.contains("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()));
@@ -247,6 +264,9 @@ mod tests {
         assert!(config.validate().is_err());
         config.groups[0].sources.push("::1".into());
         config.validate().unwrap();
+        config.groups[0].sources.push("invalid".into());
+        assert!(config.validate().unwrap_err().contains("无效 IP"));
+        config.groups[0].sources.pop();
         let mut duplicate = config.groups[0].clone();
         duplicate.id = uuid::Uuid::new_v4().to_string();
         duplicate.address = Ipv6Addr::LOCALHOST.into();
@@ -327,6 +347,12 @@ mod tests {
         save(&path, &Config::default()).unwrap();
         save(&path, &Config::default()).unwrap();
         assert_eq!(load(&path).unwrap().version, 1);
+        let invalid = Config {
+            upstream_port: 0,
+            ..Config::default()
+        };
+        assert!(save(&path, &invalid).is_err());
+        assert_eq!(load(&path).unwrap(), Config::default());
         std::fs::write(&path, b"broken").unwrap();
         assert!(load(&path).is_err());
     }

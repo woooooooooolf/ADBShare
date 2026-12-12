@@ -94,6 +94,7 @@ const zh = {
   portMappingUnsupported:
     '不支持 adb forward / reverse 端口映射，包括创建、列表和删除；依赖端口映射的调试或投屏功能无法通过本工具使用。',
   connections: '当前连接',
+  negotiating: '协商中',
   logs: '运行日志',
   noLogs: '暂无日志',
   configPath: '配置文件',
@@ -125,6 +126,11 @@ const zh = {
   adbPathPlaceholder: 'adb 或完整路径',
   upstreamPort: '本机服务端口',
   startAdb: '启动 ADB',
+  deleteGroupRequired: '请使用删除共享组操作',
+  upstreamInUse: '请先停止全部共享，再修改上游端口',
+  groupInUse: '请先停止该组，再修改或删除',
+  adbTimeout: '启动 ADB 超时',
+  adbStartFailed: '启动 ADB 失败',
   settingsHint: '连接本机已有的 ADB 服务。',
   settingsPortHint: '修改端口前请停止全部共享。',
   cancel: '取消',
@@ -273,6 +279,7 @@ const en: Record<Key, string> = {
   portMappingUnsupported:
     'ADB forward / reverse port mapping is not supported, including creating, listing, and removing mappings. Debugging or screen-mirroring features that require port mapping cannot be used through this app.',
   connections: 'Connections',
+  negotiating: 'Negotiating',
   logs: 'Activity log',
   noLogs: 'No activity yet',
   configPath: 'Config file',
@@ -304,6 +311,11 @@ const en: Record<Key, string> = {
   adbPathPlaceholder: 'adb or a full path',
   upstreamPort: 'Local server port',
   startAdb: 'Start ADB',
+  deleteGroupRequired: 'Use Delete group to remove a group.',
+  upstreamInUse: 'Stop all groups before changing the upstream port.',
+  groupInUse: 'Stop this group before editing.',
+  adbTimeout: 'Starting ADB timed out.',
+  adbStartFailed: 'Could not start ADB.',
   settingsHint: 'Connect to the existing local ADB server.',
   settingsPortHint: 'Stop all groups before changing the port.',
   cancel: 'Cancel',
@@ -406,6 +418,17 @@ export function translate(root: ParentNode = document) {
     .forEach((el) => (el.placeholder = t(el.dataset.placeholder as Key)));
 }
 export function errorText(value: unknown): string {
+  if (value && typeof value === 'object' && 'code' in value) {
+    switch (value.code) {
+      case 'deleteGroupRequired':
+      case 'upstreamInUse':
+      case 'groupInUse':
+      case 'adbTimeout':
+        return t(value.code);
+      case 'adbStartFailed':
+        return [t(value.code), 'detail' in value && value.detail].filter(Boolean).join(' ');
+    }
+  }
   const text = String(value);
   if (language === 'zh') return text;
   const known: [string, string][] = [
@@ -414,7 +437,6 @@ export function errorText(value: unknown): string {
       'Sharing stopped. Firewall cleanup failed; the group was kept. Retry deletion.',
     ],
     ['防火墙清理记录无法读取', 'The firewall cleanup record could not be read.'],
-    ['无效 IPv4', 'Enter a valid IPv4 source address.'],
     ['无效 IP', 'Enter a valid IPv4 or IPv6 source address.'],
     [
       'IPv4 映射地址',
@@ -433,23 +455,19 @@ export function errorText(value: unknown): string {
     ['无效 CIDR', 'Enter a valid CIDR prefix (IPv4: 0–32; IPv6: 0–128).'],
     ['无法连接本机 ADB', en.noUpstream],
     ['至少一台设备', 'Select at least one device.'],
-    ['请先选择至少一台设备', 'Select at least one device.'],
     ['共享组监听地址和端口重复', 'Another group uses this address and port.'],
     ['请填写组名', 'Enter a name, valid adapter address and port.'],
     ['来源', 'Enter at least one valid source address or subnet.'],
-    ['请先停止全部共享', 'Stop all groups before changing the upstream port.'],
-    ['请先停止该组', 'Stop this group before editing.'],
     ['防火墙仍存在', 'Firewall rules remain. Retry cleanup.'],
     ['防火墙操作失败', 'Firewall operation failed or elevation was canceled.'],
     ['配置读取错误', 'Fix the configuration file before continuing.'],
+    ['配置版本', 'Unsupported configuration version or port.'],
     ['无效', 'Invalid configuration value.'],
     ['找不到', 'Not found.'],
     ['未找到', 'Not found.'],
     ['正在退出', 'The app is shutting down.'],
     ['该组已运行', 'This group is already running.'],
     ['设置已更改', 'Local ADB settings changed. Refresh and retry.'],
-    ['启动 ADB 超时', 'Starting ADB timed out.'],
-    ['配置版本', 'Unsupported configuration version or port.'],
   ];
   return (
     known.find(([part]) => text.includes(part))?.[1] ||
