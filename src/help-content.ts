@@ -33,7 +33,8 @@ export const helpContent: Record<'zh' | 'en', HelpContent> = {
     dailyTitle: '日常操作',
     daily: [
       '启动前会重新检查网卡、地址和协议的实际绑定能力，缺少所需协议地址时不能启动。IPv6 命令使用 -H "[地址]"；fe80:: 链路本地地址需要远端电脑自己的接口编号。本机上游 ADB 仍使用 IPv4 回环地址。',
-      '每组可以独立启停。设备禁用会断开该设备的共享会话；停止组会断开该组全部共享会话。重新打开程序不会自动恢复共享。',
+      '切换网卡、地址或协议时保留已保存和手填的来源。新启用的协议若缺少来源，会按网卡补上默认网段，请在共享前核对。仅监听一种协议时，另一种协议的来源暂不生效。',
+      '每组可以独立启停。设备禁用会断开该设备的共享会话。取消勾选后在保存前重新勾选，仍保留禁用状态。停止组会断开该组全部共享会话。重新打开程序不会自动恢复共享。',
       '修改运行中的组前先停止共享；修改本机 ADB 服务端口前先停止全部组。本机可以继续直接使用原有 ADB Server。',
       '运行日志只保留本次运行的有界内存记录，交互数据是有上限的预览。需要保留时及时复制或保存；完整命令输出应由远端保存。',
       'Windows 停止共享保留规则，移除规则会先停止组；删除组和退出程序会清理规则。清理失败时按界面提示重试。',
@@ -134,7 +135,8 @@ export const helpContent: Record<'zh' | 'en', HelpContent> = {
     dailyTitle: 'Daily use',
     daily: [
       'Startup rechecks the adapter, addresses and protocol bind capability. Missing required addresses prevent sharing. IPv6 commands use -H "[address]". Link-local fe80:: addresses require the remote computer’s own interface index. Local upstream ADB still uses IPv4 loopback.',
-      'Groups start and stop independently. Disabling a device disconnects its shared sessions; stopping a group disconnects all its sessions. Restarting the app does not resume sharing automatically.',
+      'Changing the adapter, address or protocol preserves saved and hand-entered sources. Check the suggested subnet for a newly enabled protocol without a source. Sources for inactive protocols are ignored.',
+      'Groups start and stop independently. Disabling a device disconnects its shared sessions. Unchecking and rechecking it before saving keeps it disabled. Stopping a group disconnects all its sessions. Restarting the app does not resume sharing automatically.',
       'Stop a group before editing it, and stop all groups before changing the local ADB server port. Local tools can continue using the original ADB Server directly.',
       'Logs are bounded, in-memory records for the current run. Payload previews are truncated. Copy or save records when needed; capture complete command output on the remote computer.',
       'On Windows, stopping sharing keeps its firewall rule. Removing a rule stops the group first. Deleting groups and exiting clean up rules; retry if cleanup fails.',

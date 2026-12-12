@@ -25,9 +25,10 @@ export function endpointAvailable(g: Group, interfaces: readonly Interface[], mo
     )
   );
 }
+export const isLinkLocal = (address: string) => /^fe[89ab]/i.test(address);
 export function commandHost(address: string, scope?: number) {
   if (!address.includes(':')) return address;
   // A link-local zone is the CLIENT's interface index, never the server's.
-  const scoped = /^fe[89ab]/i.test(address) ? `${address}%${scope ?? 'INTERFACE'}` : address;
+  const scoped = isLinkLocal(address) ? `${address}%${scope ?? 'INTERFACE'}` : address;
   return `"[${scoped}]"`;
 }

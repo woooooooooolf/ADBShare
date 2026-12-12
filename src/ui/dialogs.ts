@@ -1,17 +1,15 @@
 import { $, dialog } from './dom';
 
 export function confirmAction(title: string, text: string): Promise<boolean> {
+  const modal = dialog('confirm-dialog');
+  if (modal.open) return Promise.resolve(false);
   $('confirm-title').textContent = title;
   $('confirm-text').textContent = text;
-  dialog('confirm-dialog').showModal();
+  // Esc, backdrop dismissal and shutdown all close without a form result.
+  modal.returnValue = '';
+  modal.showModal();
   return new Promise((resolve) => {
-    const finish = (v: boolean) => {
-      dialog('confirm-dialog').close();
-      resolve(v);
-    };
-    $('confirm-yes').onclick = () => finish(true);
-    $('confirm-no').onclick = () => finish(false);
-    dialog('confirm-dialog').oncancel = () => finish(false);
+    modal.addEventListener('close', () => resolve(modal.returnValue === 'confirm'), { once: true });
   });
 }
 

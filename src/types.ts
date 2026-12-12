@@ -15,10 +15,10 @@ export type Device = {
   state: string;
   model: string;
   transportId: string;
-  kind: string;
+  kind: 'usb' | 'local' | '';
 };
-export type Session = { id: number; peer: string; serial: string; since: number };
-export type Runtime = { id: string; status: string; sessions: Session[] };
+export type Session = { id: number; peer: string; serial: string | null; since: number };
+export type Runtime = { id: string; status: 'running' | 'failed'; sessions: Session[] };
 export type Interface = {
   id: string;
   name: string;
@@ -27,7 +27,7 @@ export type Interface = {
   family: 'ipv4' | 'ipv6';
   scopeId: number;
   available: boolean;
-  reason: string | null;
+  reason: 'adapterDown' | 'addressNotPreferred' | 'missingScope' | 'protocolUnavailable' | null;
 };
 export type Snapshot = {
   config: Config;

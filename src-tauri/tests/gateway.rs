@@ -54,6 +54,9 @@ async fn lab() -> Lab {
                     let mut previous = None;
                     loop {
                         let value = inventory.lock().unwrap().clone();
+                        if value == "END-PROTO" {
+                            return;
+                        }
                         if previous.as_ref() != Some(&value) {
                             let payload = tracker_payload(&value);
                             if adb::frame_bytes(&mut socket, &payload).await.is_err() {
@@ -107,7 +110,27 @@ async fn lab() -> Lab {
                     let Ok(service) = adb::read_frame(&mut socket).await else {
                         return;
                     };
-                    seen.lock().unwrap().push(service);
+                    seen.lock().unwrap().push(service.clone());
+                    match service.as_str() {
+                        "exec:upstream-failure" => {
+                            adb::fail(&mut socket, "service unavailable").await.unwrap();
+                            return;
+                        }
+                        "exec:close-before-reply" => return,
+                        "exec:partial-reset" => {
+                            socket.write_all(b"OKAY").await.unwrap();
+                            socket
+                                .write_all(&[0, 255, 65, 66, 0, 255, 254, 121])
+                                .await
+                                .unwrap();
+                            socket.read_u8().await.unwrap();
+                            socket2::SockRef::from(&socket)
+                                .set_linger(Some(Duration::ZERO))
+                                .unwrap();
+                            return;
+                        }
+                        _ => {}
+                    }
                     if socket.write_all(b"OKAY").await.is_err() {
                         return;
                     }
@@ -848,4 +871,141 @@ async fn ipv6_source_policy_on_an_available_adapter_including_link_local_scope()
     adb::read_status(&mut c).await.unwrap();
     assert!(adb::read_frame(&mut c).await.unwrap().contains("A device"));
     r.stop().await;
+}
+
+#[tokio::test]
+async fn failed_device_streams_report_errors_only_until_the_first_response_byte() {
+    let lab = lab().await;
+    let g = group(&["A"]);
+    let logs = adbshare::history::Logs::default();
+    let running = gateway::start(g.clone(), lab.port, logs.clone())
+        .await
+        .unwrap();
+    for service in ["exec:upstream-failure", "exec:close-before-reply"] {
+        let mut client = open(&g, "host:transport:A").await;
+        adb::read_status(&mut client).await.unwrap();
+        adb::frame(&mut client, service).await.unwrap();
+        let mut status = [0; 4];
+        client.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"FAIL", "{service}");
+        let reason = adb::read_frame(&mut client).await.unwrap();
+        assert!(!reason.is_empty());
+        if service == "exec:upstream-failure" {
+            assert_eq!(reason, "service unavailable");
+        }
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    let mut client = open(&g, "host:transport:A").await;
+    adb::read_status(&mut client).await.unwrap();
+    adb::frame(&mut client, "exec:partial-reset").await.unwrap();
+    adb::read_status(&mut client).await.unwrap();
+    let mut payload = [0; 8];
+    client.read_exact(&mut payload).await.unwrap();
+    assert_eq!(payload, [0, 255, 65, 66, 0, 255, 254, 121]);
+    // Signal the synthetic upstream only after all eight bytes have arrived.
+    client.write_all(&[1]).await.unwrap();
+    let mut tail = vec![];
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut tail))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tail.is_empty(), "extra bytes in device output: {tail:?}");
+    running.stop().await;
+    let view = logs.lock().unwrap().view(Some(&g.id), Some("A"));
+    assert!(view.records.iter().any(|r| r.kind == "error"
+        && view
+            .records
+            .iter()
+            .any(|s| s.session == r.session && s.message == "exec:partial-reset")));
+}
+
+#[tokio::test]
+async fn protobuf_tracking_ends_without_a_status_frame_after_upstream_eof() {
+    let lab = lab().await;
+    let g = group(&["A"]);
+    let running = gateway::start(g.clone(), lab.port, Default::default())
+        .await
+        .unwrap();
+    let mut client = open(&g, "host:track-devices-proto-binary").await;
+    adb::read_status(&mut client).await.unwrap();
+    assert!(!adb::read_frame_bytes(&mut client).await.unwrap().is_empty());
+    *lab.list.lock().unwrap() = "END-PROTO".into();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), client.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn text_tracking_waits_for_a_successful_snapshot_and_distinguishes_empty_from_error() {
+    let lab = lab().await;
+    let g = group(&["A", "B"]);
+    let running = gateway::start(g.clone(), lab.port, Default::default())
+        .await
+        .unwrap();
+    let mut client = open(&g, "host:track-devices").await;
+    adb::read_status(&mut client).await.unwrap();
+    assert_eq!(
+        adb::read_frame(&mut client).await.unwrap(),
+        "A\tdevice\nB\tdevice\n"
+    );
+
+    *lab.list.lock().unwrap() = "FAIL:temporary failure".into();
+    let queries = || {
+        lab.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| *r == "host:devices-l")
+            .count()
+    };
+    let before = queries();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while queries() < before + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // A new subscription can report the failure. The established one retains its last snapshot.
+    let mut unavailable = open(&g, "host:track-devices-l").await;
+    assert!(adb::read_status(&mut unavailable)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("temporary failure"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.read_u8())
+            .await
+            .is_err()
+    );
+    running.set_device_enabled("A", false);
+    assert_eq!(adb::read_frame(&mut client).await.unwrap(), "B\tdevice\n");
+    *lab.list.lock().unwrap() = String::new();
+    assert_eq!(adb::read_frame(&mut client).await.unwrap(), "");
+    *lab.list.lock().unwrap() = "A device\nB device\n".into();
+    assert_eq!(adb::read_frame(&mut client).await.unwrap(), "B\tdevice\n");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn first_inventory_failure_is_not_a_successful_empty_list() {
+    let lab = lab().await;
+    *lab.list.lock().unwrap() = "FAIL:initial error".into();
+    let g = group(&["A"]);
+    let running = gateway::start(g.clone(), lab.port, Default::default())
+        .await
+        .unwrap();
+    let mut client = open(&g, "host:track-devices").await;
+    assert!(adb::read_status(&mut client)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("initial error"));
+    running.stop().await;
 }

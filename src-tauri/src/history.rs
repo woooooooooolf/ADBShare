@@ -25,11 +25,41 @@ pub struct Record {
     pub hex: String,
     pub text: String,
 }
+
+type Scope = (Option<String>, Option<String>);
+
+#[derive(Default)]
+struct ScopeIndex {
+    ids: VecDeque<u64>,
+    dropped: u64,
+}
+
+impl ScopeIndex {
+    fn evict_oldest(&mut self) -> u64 {
+        self.dropped += 1;
+        self.ids.pop_front().expect("non-empty history scope")
+    }
+}
+
+struct Filter<'a> {
+    group: Option<&'a str>,
+    serial: Option<&'a str>,
+}
+
+impl Filter<'_> {
+    fn matches(&self, group: &Option<String>, serial: &Option<String>) -> bool {
+        self.group.is_none_or(|v| group.as_deref() == Some(v))
+            && self.serial.is_none_or(|v| serial.as_deref() == Some(v))
+    }
+}
+
 #[derive(Default)]
 pub struct History {
-    records: VecDeque<Record>,
+    // Keep one chronological copy. Each scope indexes only its retained IDs,
+    // so eviction never scans unrelated records, even with many active groups.
+    records: BTreeMap<u64, Record>,
     next: u64,
-    dropped: BTreeMap<(Option<String>, Option<String>), u64>,
+    scopes: BTreeMap<Scope, ScopeIndex>,
     states: BTreeMap<String, String>,
     members: BTreeMap<String, Vec<String>>,
 }
@@ -42,24 +72,85 @@ pub struct View {
     pub per_scope_limit: usize,
     pub payload_limit: usize,
 }
+impl Record {
+    fn payload(group: &str, serial: &str, session: u64, direction: &str, data: &[u8]) -> Self {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let sample = &data[..data.len().min(PAYLOAD_LIMIT)];
+        let mut hex = String::with_capacity(sample.len() * 3);
+        for &byte in sample {
+            if !hex.is_empty() {
+                hex.push(' ');
+            }
+            hex.push(HEX[(byte >> 4) as usize] as char);
+            hex.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        let text = String::from_utf8_lossy(sample)
+            .chars()
+            .map(|c| {
+                if c.is_control() && c != '\n' && c != '\t' {
+                    '·'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        Self {
+            id: 0,
+            time: 0,
+            group_id: Some(group.into()),
+            serial: Some(serial.into()),
+            session: Some(session),
+            kind: direction.into(),
+            message: String::new(),
+            bytes: data.len(),
+            hex,
+            text,
+        }
+    }
+}
+
+// Format previews before taking the shared lock. Membership is checked at
+// insertion so a late capture cannot recreate history for a removed device.
+pub fn capture_payload(
+    logs: &Logs,
+    group: &str,
+    serial: &str,
+    session: u64,
+    direction: &str,
+    data: &[u8],
+) {
+    let record = Record::payload(group, serial, session, direction, data);
+    logs.lock().unwrap().push(record);
+}
+
 impl History {
+    fn retain_scopes(&mut self, keep: impl Fn(&Option<String>, &Option<String>) -> bool) {
+        self.scopes.retain(|(group, serial), scope| {
+            if keep(group, serial) {
+                return true;
+            }
+            for id in &scope.ids {
+                self.records.remove(id);
+            }
+            false
+        });
+    }
+
     pub fn configure(&mut self, groups: &[Group]) {
-        self.members = groups
+        let members: BTreeMap<_, _> = groups
             .iter()
             .map(|g| (g.id.clone(), g.members.clone()))
             .collect();
-        let members = &self.members;
-        let keep = |group: &Option<String>, serial: &Option<String>| {
+        self.retain_scopes(|group, serial| {
             group.as_ref().is_none_or(|g| {
                 members
                     .get(g)
                     .is_some_and(|list| serial.as_ref().is_none_or(|s| list.contains(s)))
             })
-        };
-        self.records.retain(|r| keep(&r.group_id, &r.serial));
-        self.dropped.retain(|(g, s), _| keep(g, s));
+        });
         self.states
             .retain(|s, _| members.values().any(|list| list.contains(s)));
+        self.members = members;
     }
     pub fn register(&mut self, group: &Group) {
         self.members.insert(group.id.clone(), group.members.clone());
@@ -93,34 +184,9 @@ impl History {
         direction: &str,
         data: &[u8],
     ) {
-        let sample = &data[..data.len().min(PAYLOAD_LIMIT)];
-        self.push(Record {
-            id: 0,
-            time: 0,
-            group_id: Some(group.into()),
-            serial: Some(serial.into()),
-            session: Some(session),
-            kind: direction.into(),
-            message: String::new(),
-            bytes: data.len(),
-            hex: sample
-                .iter()
-                .map(|b| format!("{b:02X} "))
-                .collect::<String>()
-                .trim_end()
-                .into(),
-            text: String::from_utf8_lossy(sample)
-                .chars()
-                .map(|c| {
-                    if c.is_control() && c != '\n' && c != '\t' {
-                        '·'
-                    } else {
-                        c
-                    }
-                })
-                .collect(),
-        });
+        self.push(Record::payload(group, serial, session, direction, data));
     }
+
     fn push(&mut self, mut record: Record) {
         if let Some(g) = &record.group_id {
             if !self
@@ -138,29 +204,30 @@ impl History {
             .unwrap_or_default()
             .as_millis() as u64;
         // Event text is bounded as well as binary captures.
-        record.message = record.message.chars().take(1024).collect();
-        let scope = (record.group_id.clone(), record.serial.clone());
-        if self
-            .records
-            .iter()
-            .filter(|r| r.group_id == scope.0 && r.serial == scope.1)
-            .count()
-            >= PER_SCOPE_LIMIT
-        {
-            let index = self
-                .records
-                .iter()
-                .position(|r| r.group_id == scope.0 && r.serial == scope.1)
-                .unwrap();
-            self.records.remove(index);
-            *self.dropped.entry(scope).or_default() += 1;
+        if record.message.len() > 1024 {
+            record.message = record.message.chars().take(1024).collect();
         }
-        if self.records.len() >= TOTAL_LIMIT {
-            let r = self.records.pop_front().unwrap();
-            *self.dropped.entry((r.group_id, r.serial)).or_default() += 1;
+
+        let key = (record.group_id.clone(), record.serial.clone());
+        let scope = self.scopes.entry(key).or_default();
+        if scope.ids.len() == PER_SCOPE_LIMIT {
+            self.records.remove(&scope.evict_oldest());
         }
-        self.records.push_back(record);
+        scope.ids.push_back(record.id);
+        self.records.insert(record.id, record);
+
+        // Evict locally first: a full scope may have already made room.
+        if self.records.len() > TOTAL_LIMIT {
+            let (id, oldest) = self.records.pop_first().expect("non-empty history");
+            let owner = self
+                .scopes
+                .get_mut(&(oldest.group_id, oldest.serial))
+                .expect("all retained records have a scope");
+            let removed = owner.evict_oldest();
+            debug_assert_eq!(id, removed);
+        }
     }
+
     pub fn observe(&mut self, devices: &[Device]) {
         let current: BTreeMap<_, _> = devices
             .iter()
@@ -187,22 +254,19 @@ impl History {
             .collect();
     }
     pub fn view(&self, group: Option<&str>, serial: Option<&str>) -> View {
-        let matches = |g: &Option<String>, s: &Option<String>| {
-            group.is_none_or(|v| g.as_deref() == Some(v))
-                && serial.is_none_or(|v| s.as_deref() == Some(v))
-        };
+        let filter = Filter { group, serial };
         View {
             records: self
                 .records
-                .iter()
-                .filter(|r| matches(&r.group_id, &r.serial))
+                .values()
+                .filter(|r| filter.matches(&r.group_id, &r.serial))
                 .cloned()
                 .collect(),
             dropped: self
-                .dropped
+                .scopes
                 .iter()
-                .filter(|((g, s), _)| matches(g, s))
-                .map(|(_, n)| n)
+                .filter(|((g, s), _)| filter.matches(g, s))
+                .map(|(_, scope)| scope.dropped)
                 .sum(),
             states: self.states.clone(),
             per_scope_limit: PER_SCOPE_LIMIT,
@@ -210,12 +274,8 @@ impl History {
         }
     }
     pub fn reset(&mut self, group: Option<&str>, serial: Option<&str>) {
-        let matches = |g: &Option<String>, s: &Option<String>| {
-            group.is_none_or(|v| g.as_deref() == Some(v))
-                && serial.is_none_or(|v| s.as_deref() == Some(v))
-        };
-        self.records.retain(|r| !matches(&r.group_id, &r.serial));
-        self.dropped.retain(|(g, s), _| !matches(g, s));
+        let filter = Filter { group, serial };
+        self.retain_scopes(|g, s| !filter.matches(g, s));
     }
 }
 pub fn log(logs: &Logs, message: impl Into<String>) {
@@ -264,6 +324,75 @@ mod tests {
         assert!(h.view(Some("a"), Some("A")).records.is_empty());
         assert_eq!(h.view(None, None).records.len(), 2);
     }
+
+    #[test]
+    fn capture_preserves_hex_text_and_ignores_removed_members() {
+        let logs = Logs::default();
+        logs.lock().unwrap().configure(&[group("a", &["A"])]);
+        let bytes = b"\x00\n\t\r_\xff\xe4\xb8\xad";
+        capture_payload(&logs, "a", "A", 7, "send", bytes);
+        let records = logs.lock().unwrap().view(None, None).records;
+        assert_eq!(records[0].bytes, bytes.len());
+        assert_eq!(records[0].hex, "00 0A 09 0D 5F FF E4 B8 AD");
+        assert_eq!(records[0].text, "·\n\t·_\u{fffd}中");
+        logs.lock().unwrap().configure(&[]);
+        capture_payload(&logs, "a", "A", 7, "receive", bytes);
+        assert!(logs.lock().unwrap().view(None, None).records.is_empty());
+    }
+
+    #[test]
+    fn interleaved_scopes_evict_in_order_and_clear_their_own_counts() {
+        let mut h = History::default();
+        let groups: Vec<_> = (0..TOTAL_LIMIT / PER_SCOPE_LIMIT)
+            .map(|i| group(&i.to_string(), &["A"]))
+            .collect();
+        h.configure(&groups);
+        for _ in 0..PER_SCOPE_LIMIT {
+            for g in &groups {
+                h.event(Some(&g.id), Some("A"), None, "request", "");
+            }
+        }
+
+        // Every scope is full. A local eviction must remove #2, not #1.
+        h.event(Some("1"), Some("A"), None, "request", "");
+        let all = h.view(None, None);
+        assert_eq!(all.records.len(), TOTAL_LIMIT);
+        assert_eq!(all.dropped, 1);
+        assert_eq!((all.records[0].id, all.records[1].id), (1, 3));
+
+        // A new scope evicts #1 globally. Scope 0 can then refill and evict #3.
+        h.event(None, None, None, "system", "");
+        h.event(Some("0"), Some("A"), None, "request", "");
+        let all = h.view(None, None);
+        assert_eq!(all.records.len(), TOTAL_LIMIT);
+        assert_eq!(all.dropped, 3);
+        assert!(all
+            .records
+            .iter()
+            .map(|r| r.id)
+            .eq(4..=TOTAL_LIMIT as u64 + 3));
+        for id in ["0", "1", "2"] {
+            assert_eq!(h.view(Some(id), Some("A")).dropped, 1);
+        }
+
+        h.reset(Some("1"), Some("A"));
+        assert_eq!(h.view(None, None).dropped, 2);
+        assert!(h.view(Some("1"), None).records.is_empty());
+        h.configure(&groups[1..]);
+        assert_eq!(h.view(None, None).dropped, 1);
+        assert!(h.view(Some("0"), None).records.is_empty());
+        h.reset(Some("2"), None);
+        assert_eq!(h.view(None, None).dropped, 0);
+        assert_eq!(h.view(None, None).records.last().unwrap().kind, "system");
+        h.reset(None, None);
+        assert!(h.view(None, None).records.is_empty());
+        h.event(Some("1"), Some("A"), None, "request", "");
+        assert_eq!(
+            h.view(Some("1"), None).records[0].id,
+            TOTAL_LIMIT as u64 + 4
+        );
+    }
+
     #[test]
     fn state_changes_are_logged_once_for_every_group_sharing_a_device() {
         let mut h = History::default();

@@ -3,7 +3,7 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{helper, Windows};
 
-use crate::model::Group;
+use crate::model::{stage_json, Group};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 pub trait Backend: Send + Sync {
@@ -33,13 +33,9 @@ impl Firewall {
             return Ok(());
         }
         let dir = self.ledger.parent().ok_or("无效清理记录路径")?;
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-        use std::io::Write;
-        file.write_all(&serde_json::to_vec_pretty(ids).map_err(|e| e.to_string())?)
+        stage_json(dir, ids)?
+            .persist(&self.ledger)
             .map_err(|e| e.to_string())?;
-        file.as_file().sync_all().map_err(|e| e.to_string())?;
-        file.persist(&self.ledger).map_err(|e| e.to_string())?;
         Ok(())
     }
     fn reconcile(

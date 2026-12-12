@@ -329,6 +329,7 @@ try {
       const group = JSON.parse(await readFile(path.join(directory, 'config.json'), 'utf8'))
         .groups[0];
       assert.equal(group.address, mode === 'ipv6' ? '::1' : '127.0.0.1');
+      assert.deepEqual(group.sources, ['203.0.113.10/32', '::1/128']);
       if (mode === 'dual') assert.equal(group.ipv6Address, '::1');
       await click('toggle');
       await eventually('return document.getElementById("group-state").hidden');
